@@ -917,11 +917,14 @@ class TestSpeakerEditCallbacks:
         config = _make_config(_make_speaker_config(name="Wyse"))
         app = QobuzProxy(config)
         app._api_client = MagicMock()
+        app._is_running = True
 
         offline = _make_mock_speaker("Wyse", starts=False)
 
         async def start_during_logout() -> bool:
-            app._speakers_epoch += 1  # what _stop_speakers() does on logout
+            # What a logout does: stop speakers (epoch bump) and drop the client.
+            app._speakers_epoch += 1
+            app._api_client = None
             return False
 
         offline.start = AsyncMock(side_effect=start_during_logout)
