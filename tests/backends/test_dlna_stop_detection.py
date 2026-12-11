@@ -17,7 +17,7 @@ from qobuz_proxy.backends.dlna.backend import (
     DLNABackend,
 )
 from qobuz_proxy.backends.dlna.client import DLNAClient
-from qobuz_proxy.backends.types import PlaybackState
+from qobuz_proxy.backends.types import BackendTrackMetadata, PlaybackState
 
 QOBUZ_URI = "http://proxy:7120/audio/123.flac"
 
@@ -161,6 +161,21 @@ async def test_renderer_back_after_outage_does_not_end_the_track(backend, monkey
     )
     backend.interrupted.assert_called_once_with(199_000)
     backend.ended.assert_not_called()
+
+
+async def test_earlier_outage_does_not_count_against_a_new_track(backend, monkeypatch):
+    """An outage timestamp left from before must not turn one blip into a stop."""
+    backend._state_unreadable_since = -10_000.0  # long ago, never cleared
+    backend._client.set_av_transport_uri.return_value = True
+    backend._client.play.return_value = True
+    metadata = BackendTrackMetadata(track_id="456", title="Next", artist="Artist")
+    await backend.play("http://proxy:7120/audio/456.flac", metadata)
+    backend._playback_started_at = 0.0
+    backend._client.get_media_info.return_value = backend._current_proxy_url
+    backend._client.get_transport_info.return_value = None
+    await poll_offline(backend, monkeypatch, times=1, seconds_per_poll=STATE_POLL_INTERVAL_SECONDS)
+    backend.interrupted.assert_not_called()
+    assert backend._state == PlaybackState.PLAYING
 
 
 async def test_paused_renderer_that_stays_unreachable_reads_as_stopped(backend, monkeypatch):

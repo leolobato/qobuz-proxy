@@ -48,8 +48,9 @@ PLAYBACK_START_GRACE_PERIOD_SECONDS = 5.0
 # How long the transport state may stay unreadable before the renderer counts as
 # gone. One failed read is a blip, not a stop (GitHub #51), but a renderer that
 # was switched off or left the network must not look like it plays forever.
-# Each read of an unreachable renderer takes ~36 s (3 SOAP attempts with a 10 s
-# timeout), so in practice this fires on the second failed read.
+# A read of an unreachable renderer can itself take ~36 s (3 SOAP attempts with
+# a 10 s timeout), so in practice the renderer is given up on 30 s to a bit over
+# a minute after it went silent.
 STATE_UNREADABLE_LIMIT_SECONDS = 30.0
 
 # A stop with more than this much of the track left is not a natural track end
@@ -240,8 +241,9 @@ class DLNABackend(AudioBackend):
             if track_uri and track_uri in (self._current_proxy_url, self._next_track_proxy_url):
                 return track_uri
             if track_uri is None and _is_idle_placeholder(uri):
-                # Unknown, not a takeover: one failed read at a natural track
-                # end must not leave the session.
+                # Placeholder with no TrackURI (the read failed or it was empty):
+                # unknown, not a takeover, so one failed read at a natural track
+                # end does not leave the session.
                 return None
         return uri
 
@@ -513,6 +515,7 @@ class DLNABackend(AudioBackend):
             self._playback_started_at = time.monotonic()
             self._loading_after_playing = False
             self._end_reported_for = None
+            self._state_unreadable_since = None
             self._notify_state_change(PlaybackState.PLAYING)
             logger.info(f"Playing: {metadata.artist} - {metadata.title}")
 
@@ -593,6 +596,7 @@ class DLNABackend(AudioBackend):
         """
         if self._client and await self._owns_transport() and await self._client.play():
             self._end_reported_for = None
+            self._state_unreadable_since = None
             self._notify_state_change(PlaybackState.PLAYING)
             return True
         return False
@@ -637,6 +641,7 @@ class DLNABackend(AudioBackend):
             raise RuntimeError("Cannot seek: renderer is not playing the Qobuz track")
         if self._client and await self._client.seek(position_ms):
             self._end_reported_for = None
+            self._state_unreadable_since = None
             self._position_ms = position_ms
             self._furthest_position_ms = position_ms
             self._notify_position_update(position_ms)
