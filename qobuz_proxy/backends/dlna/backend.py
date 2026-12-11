@@ -58,7 +58,8 @@ STATE_UNREADABLE_LIMIT_SECONDS = 30.0
 EARLY_STOP_MARGIN_MS = 15_000
 
 # Placeholder Bose SoundTouch puts in CurrentURI after a Stop (GitHub #43).
-IDLE_PLACEHOLDER_PREFIX = "qplay:"
+# Matched exactly: other qplay: URIs may be a real source.
+IDLE_PLACEHOLDER_URI = "qplay://"
 # Transport states of a renderer that is not playing anything. SoundTouch
 # reports PAUSED_PLAYBACK after a Stop.
 NOT_PLAYING_STATES = ("STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT")
@@ -89,7 +90,7 @@ def _source_label(uri: Optional[str]) -> str:
 
 
 def _is_idle_placeholder(uri: Optional[str]) -> bool:
-    return uri is not None and uri.lower().startswith(IDLE_PLACEHOLDER_PREFIX)
+    return uri is not None and uri.strip().lower() == IDLE_PLACEHOLDER_URI
 
 
 def _format_ms(ms: int) -> str:
@@ -238,6 +239,10 @@ class DLNABackend(AudioBackend):
             track_uri = await self._client.get_track_uri()
             if track_uri and track_uri in (self._current_proxy_url, self._next_track_proxy_url):
                 return track_uri
+            if track_uri is None and _is_idle_placeholder(uri):
+                # Unknown, not a takeover: one failed read at a natural track
+                # end must not leave the session.
+                return None
         return uri
 
     async def _owns_transport(self) -> bool:

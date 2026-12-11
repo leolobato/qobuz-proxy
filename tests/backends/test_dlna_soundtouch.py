@@ -158,3 +158,29 @@ async def test_placeholder_after_our_stop_with_failed_state_read_fails_closed(ba
     await stop_and_show_placeholder(backend, None)
     assert await backend.check_external_playback() is False
     assert await backend.can_apply_remote_state() is False
+
+
+async def test_placeholder_at_natural_end_with_failed_track_uri_read_is_not_a_takeover(
+    backend, monkeypatch
+):
+    """One failed GetPositionInfo at a natural end must not leave the session."""
+    takeover = AsyncMock()
+    backend.on_external_playback(takeover)
+    ended = MagicMock()
+    backend.on_track_ended(ended)
+    backend._duration_ms = 200_000
+    backend._furthest_position_ms = 199_000
+    backend._client.get_media_info.return_value = PLACEHOLDER_URI
+    backend._client.get_track_uri.return_value = None
+    backend._client.get_transport_info.return_value = "STOPPED"
+    assert await backend.check_external_playback() is False
+    await poll(backend, monkeypatch)
+    takeover.assert_not_awaited()
+    ended.assert_called_once()
+
+
+async def test_other_qplay_uri_after_our_stop_is_a_takeover(backend):
+    """Only the exact placeholder is idle; another qplay: URI may be a real source."""
+    await stop_and_show_placeholder(backend, "PAUSED_PLAYBACK")
+    backend._client.get_media_info.return_value = "qplay://session/42"
+    assert await backend.check_external_playback() is True
