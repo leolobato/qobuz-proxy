@@ -177,7 +177,10 @@ Environment Variables:
     dlna_group.add_argument(
         "--fixed-volume",
         action="store_true",
-        help="Ignore volume commands (for external amp control); local audio stays at 100%%",
+        help=(
+            "Ignore volume commands (for external amp control), on DLNA and local "
+            "speakers; local audio stays at 100%%"
+        ),
     )
 
     # Local Audio Backend

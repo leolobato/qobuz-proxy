@@ -428,3 +428,21 @@ class TestRepeatOneNaturalEnd:
         await player._restart_current_track(ended_track)
 
         backend.play.assert_not_awaited()
+
+
+class TestFixedVolume:
+    async def test_rebroadcast_reports_full_volume(self):
+        """Re-selecting a fixed-volume speaker told the app 50, not 100."""
+        player, backend = _make_player()
+        report = AsyncMock()
+        player.set_volume_report_callback(report)
+        player.set_fixed_volume_mode(True)
+        await player.broadcast_current_volume()
+        report.assert_awaited_once_with(100)
+
+    async def test_volume_commands_are_ignored(self):
+        player, backend = _make_player()
+        backend.set_volume = AsyncMock()
+        player.set_fixed_volume_mode(True)
+        assert await player.set_volume(30) == 100
+        backend.set_volume.assert_not_awaited()

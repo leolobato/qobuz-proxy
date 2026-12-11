@@ -237,6 +237,9 @@ class QobuzPlayer:
     def set_fixed_volume_mode(self, enabled: bool) -> None:
         """Enable or disable fixed volume mode."""
         self._fixed_volume = enabled
+        if enabled:
+            # What get_volume() reports, so a re-broadcast tells the app 100 too.
+            self._volume = 100
         logger.info(f"Fixed volume mode: {enabled}")
 
     def set_next_track_callbacks(
