@@ -1357,6 +1357,7 @@ class TestSpeakerEditValidationAndSaveErrors:
         config = _make_config(_make_speaker_config(name="Desk"))
         app = QobuzProxy(config)
         app._api_client = MagicMock()
+        app._is_running = True
         app._schedule_speaker_retry(config.speakers[0])
 
         with (
@@ -1368,6 +1369,27 @@ class TestSpeakerEditValidationAndSaveErrors:
         retry = app._speaker_retry_tasks.get("desk")
         assert retry is not None and not retry.done()
         await app._stop_speakers()
+
+    @pytest.mark.parametrize("logged_in, running", [(False, True), (True, False)])
+    async def test_failed_save_does_not_retry_after_logout_or_shutdown(self, logged_in, running):
+        """A logout or shutdown while the old retry unwound: no retry is left behind."""
+        from qobuz_proxy.webui.config_writer import ConfigSaveError
+
+        config = _make_config(_make_speaker_config(name="Desk"))
+        app = QobuzProxy(config)
+        app._api_client = MagicMock()
+        app._is_running = True
+        app._schedule_speaker_retry(config.speakers[0])
+        app._api_client = MagicMock() if logged_in else None
+        app._is_running = running
+
+        with (
+            patch.object(app, "_save_config", side_effect=ConfigSaveError("read-only")),
+            pytest.raises(ConfigSaveError),
+        ):
+            await app._on_edit_speaker("desk", {"max_quality": 6})
+
+        assert "desk" not in app._speaker_retry_tasks
 
     async def test_failed_save_rolls_an_add_back(self):
         from qobuz_proxy.webui.config_writer import ConfigSaveError

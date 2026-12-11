@@ -588,8 +588,14 @@ class QobuzProxy:
             self._save_config()
         except ConfigSaveError:
             self._config.speakers[config_idx] = old_config
-            # The old config was waiting for its renderer: keep retrying it
-            if retry_task is not None and speaker_idx is None:
+            # The old config was waiting for its renderer: keep retrying it,
+            # unless a logout or shutdown came while the old retry unwound.
+            if (
+                retry_task is not None
+                and speaker_idx is None
+                and self._api_client is not None
+                and self._is_running
+            ):
                 self._schedule_speaker_retry(old_config)
             raise
 
