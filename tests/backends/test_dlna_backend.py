@@ -84,6 +84,16 @@ class TestBuildDidl:
         assert "Test Album" in didl
 
 
+class TestDidlProtocolInfo:
+    """res@protocolInfo must declare byte-range support so renderers allow Pause/Seek."""
+
+    def test_declares_range_support_without_capabilities(self) -> None:
+        """GetProtocolInfo failed: still declare DLNA.ORG_OP=01, not a bare "*"."""
+        backend = _make_backend()
+        didl = backend._build_didl("http://proxy/track.flac", _make_metadata())
+        assert 'protocolInfo="http-get:*:audio/flac:DLNA.ORG_OP=01"' in didl
+
+
 class TestQualityDetectionConfirmed:
     """Backend exposes whether auto-detected quality came from explicit device info."""
 

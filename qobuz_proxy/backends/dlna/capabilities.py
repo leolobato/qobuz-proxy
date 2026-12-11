@@ -267,7 +267,7 @@ def _try_int(v: Optional[str]) -> Optional[int]:
 
 
 def build_protocol_info(
-    caps: DLNACapabilities,
+    caps: Optional[DLNACapabilities],
     mime: str,
     sr: Optional[int] = None,
     bd: Optional[int] = None,
@@ -276,7 +276,7 @@ def build_protocol_info(
     Build res@protocolInfo string matching device capabilities.
 
     Args:
-        caps: Device capabilities
+        caps: Device capabilities, or None when discovery failed
         mime: MIME type (e.g., "audio/flac")
         sr: Sample rate in Hz
         bd: Bit depth
@@ -284,7 +284,7 @@ def build_protocol_info(
     Returns:
         Protocol info string for DIDL-Lite res element
     """
-    entry = caps.best_entry_for_media(mime, sr, bd)
+    entry = caps.best_entry_for_media(mime, sr, bd) if caps else None
     if entry:
         # Re-emit exact Sink entry for compatibility. Some renderers advertise a
         # bare "*" with no DLNA.ORG_OP: re-emitting that makes them treat our
@@ -296,7 +296,8 @@ def build_protocol_info(
             else "DLNA.ORG_OP=01"
         )
         return f"{entry.protocol}:{entry.network}:{entry.content_format}:{add_str}"
-    # Generic fallback
+    # Generic fallback. Declare byte-range support: without DLNA.ORG_OP some
+    # renderers treat the stream as live and reject Pause/Seek.
     return f"http-get:*:{mime}:DLNA.ORG_OP=01"
 
 

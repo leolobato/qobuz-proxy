@@ -971,10 +971,7 @@ class DLNABackend(AudioBackend):
             )
 
         # Build protocol info string based on capabilities
-        if self._capabilities:
-            protocol_info = build_protocol_info(self._capabilities, content_type)
-        else:
-            protocol_info = f"http-get:*:{content_type}:*"
+        protocol_info = build_protocol_info(self._capabilities, content_type)
 
         # Format duration as H:MM:SS for the res element
         duration_attr = ""
