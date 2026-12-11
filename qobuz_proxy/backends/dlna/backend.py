@@ -45,6 +45,12 @@ NEAR_END_WINDOW_MS = 6_000
 # Grace period after starting playback to ignore STOPPED state (seconds)
 # This prevents false track-ended events while the device is loading
 PLAYBACK_START_GRACE_PERIOD_SECONDS = 5.0
+# How long the transport state may stay unreadable before the renderer counts as
+# gone. One failed read is a blip, not a stop (GitHub #51), but a renderer that
+# was switched off or left the network must not look like it plays forever.
+# Each read of an unreachable renderer takes ~36 s (3 SOAP attempts with a 10 s
+# timeout), so in practice this fires on the second failed read.
+STATE_UNREADABLE_LIMIT_SECONDS = 30.0
 
 # A stop with more than this much of the track left is not a natural track end
 # (another controller or the device's own buttons stopped it). Covers the poll
@@ -148,6 +154,8 @@ class DLNABackend(AudioBackend):
         # Proxy URL whose track end was already reported: one end per playback
         # attempt, so a later stop of the same URL is not a second end.
         self._end_reported_for: Optional[str] = None
+        # When the current run of failed transport-state reads began (monotonic).
+        self._state_unreadable_since: Optional[float] = None
 
         # Device capabilities
         self._capabilities: Optional[DLNACapabilities] = None
@@ -871,12 +879,15 @@ class DLNABackend(AudioBackend):
                     continue
 
                 # Get state from device; on a failed read keep the last one
+                read_started_at = time.monotonic()
                 new_state = await self._read_state()
                 if new_state is None:
-                    logger.debug(
-                        "[%s] Transport state unreadable; keeping %s", self.name, self._state
-                    )
+                    # A track the proxy could not stream is skipped whether or
+                    # not the renderer answers.
+                    if not self._skip_undelivered_track():
+                        self._handle_unreadable_state(read_started_at)
                     continue
+                self._state_unreadable_since = None
 
                 # Check if we're in the grace period after starting playback
                 in_grace_period = (
@@ -920,18 +931,7 @@ class DLNABackend(AudioBackend):
                 # Qobuz (e.g. the CDN edge failed before the first byte). Some
                 # renderers then sit in PLAYING or TRANSITIONING forever, so
                 # don't wait for a stop that may never come: skip it.
-                current_key = _proxy_key(self._current_proxy_url or "")
-                if self._delivery_failures.get(current_key) is True:
-                    del self._delivery_failures[current_key]
-                    logger.warning(
-                        "[%s] Could not stream the current track to the renderer; "
-                        "skipping to the next track",
-                        self.name,
-                    )
-                    # Mark stopped so the renderer's own stop is not a second end.
-                    self._state = PlaybackState.STOPPED
-                    self._end_reported_for = self._current_proxy_url
-                    self._notify_track_ended()
+                if self._skip_undelivered_track():
                     continue
 
                 # Detect state changes
@@ -992,6 +992,48 @@ class DLNABackend(AudioBackend):
                 break
             except Exception as e:
                 logger.debug(f"State poll error: {e}")
+
+    def _skip_undelivered_track(self) -> bool:
+        """End the current track if the proxy could not stream any of it.
+
+        Returns True when the track was skipped.
+        """
+        current_key = _proxy_key(self._current_proxy_url or "")
+        if self._delivery_failures.get(current_key) is not True:
+            return False
+        del self._delivery_failures[current_key]
+        logger.warning(
+            "[%s] Could not stream the current track to the renderer; skipping to the next track",
+            self.name,
+        )
+        # Mark stopped so the renderer's own stop is not a second end.
+        self._state = PlaybackState.STOPPED
+        self._end_reported_for = self._current_proxy_url
+        self._notify_track_ended()
+        return True
+
+    def _handle_unreadable_state(self, read_started_at: float) -> None:
+        """Keep the last state through a blip; give up on a renderer that stays gone."""
+        if self._state_unreadable_since is None:
+            self._state_unreadable_since = read_started_at
+        unreadable_for = time.monotonic() - self._state_unreadable_since
+        if unreadable_for < STATE_UNREADABLE_LIMIT_SECONDS or self._state == PlaybackState.STOPPED:
+            logger.debug("[%s] Transport state unreadable; keeping %s", self.name, self._state)
+            return
+        logger.warning(
+            "[%s] Renderer unreachable for %.0fs; treating playback as stopped",
+            self.name,
+            unreadable_for,
+        )
+        was_playing = self._state == PlaybackState.PLAYING or (
+            self._state == PlaybackState.LOADING and self._loading_after_playing
+        )
+        # If the renderer comes back and stops this URL, that is not a track end.
+        self._end_reported_for = self._current_proxy_url
+        self._loading_after_playing = False
+        if was_playing:
+            self._notify_playback_interrupted(self._furthest_position_ms)
+        self._notify_state_change(PlaybackState.STOPPED)
 
     def _next_poll_delay(self) -> float:
         """Seconds to wait before the next state poll."""

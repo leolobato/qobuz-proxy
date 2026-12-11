@@ -34,8 +34,9 @@ PREVIOUS_TRACK_THRESHOLD_MS = 3000
 _HANDOFF_POSITION_THRESHOLD_MS = 5000
 
 # While paused, the monitor watches for an external renderer stop. A DLNA
-# get_state() collapses transient read failures (and unrecognized device state
-# strings) to STOPPED, so a real stop must be confirmed by this many consecutive
+# get_state() reads unrecognized device state strings as STOPPED (a failed read
+# keeps the last state, until the renderer has been unreachable long enough to
+# count as stopped), so a real stop must be confirmed by this many consecutive
 # STOPPED polls (~0.5s each) before ending the listen — one bad poll must not
 # prematurely stop a normal paused track or lose its resume position.
 _PAUSED_STOP_CONFIRMATIONS = 3
@@ -1876,8 +1877,8 @@ class QobuzPlayer:
                     # session open, so an external stop/timeout on the renderer
                     # must close it (otherwise a later play merges into it).
                     # Require consecutive STOPPED polls before trusting it —
-                    # get_state() reports STOPPED on a transient read failure, and
-                    # one bad poll must not end a normal paused listen.
+                    # a backend may report STOPPED for one odd poll (e.g. an unknown
+                    # DLNA state string), and one bad poll must not end a paused listen.
                     if await self.backend.get_state() == PlaybackState.STOPPED:
                         self._paused_stop_polls += 1
                         if self._paused_stop_polls >= _PAUSED_STOP_CONFIRMATIONS:

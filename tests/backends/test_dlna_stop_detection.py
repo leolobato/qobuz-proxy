@@ -13,6 +13,7 @@ import pytest
 from qobuz_proxy.backends.dlna.backend import (
     NEAR_END_POLL_INTERVAL_SECONDS,
     STATE_POLL_INTERVAL_SECONDS,
+    STATE_UNREADABLE_LIMIT_SECONDS,
     DLNABackend,
 )
 from qobuz_proxy.backends.dlna.client import DLNAClient
@@ -102,6 +103,84 @@ async def test_real_stop_after_failed_reads_still_ends_track(backend, monkeypatc
     backend._client.get_transport_info.side_effect = [None, "STOPPED"]
     await poll(backend, monkeypatch, times=2)
     backend.ended.assert_called_once()
+
+
+async def poll_offline(backend, monkeypatch, times: int, seconds_per_poll: float) -> None:
+    """Poll while a clock advances, like reads that each time out on a dead renderer."""
+    clock = [1000.0]
+    monkeypatch.setattr("qobuz_proxy.backends.dlna.backend.time.monotonic", lambda: clock[0])
+    backend._is_connected = True
+    ticks = 0
+
+    async def tick(_):
+        nonlocal ticks
+        ticks += 1
+        clock[0] += seconds_per_poll
+        if ticks > times:
+            backend._is_connected = False
+
+    monkeypatch.setattr("qobuz_proxy.backends.dlna.backend.asyncio.sleep", tick)
+    await backend._poll_state_loop()
+
+
+def go_offline(backend) -> None:
+    backend._client.get_transport_info.return_value = None
+    backend._client.get_media_info.return_value = None
+    backend._client.get_track_uri.return_value = None
+    backend._client.get_position_info.return_value = None
+
+
+async def test_renderer_that_stays_unreachable_interrupts_playback(backend, monkeypatch):
+    """A renderer switched off mid-track must not look like it plays forever."""
+    backend._furthest_position_ms = 20_000
+    go_offline(backend)
+    await poll_offline(
+        backend, monkeypatch, times=4, seconds_per_poll=STATE_UNREADABLE_LIMIT_SECONDS / 2
+    )
+    backend.interrupted.assert_called_once_with(20_000)
+    backend.ended.assert_not_called()
+    assert backend._state == PlaybackState.STOPPED
+    assert await backend.get_state() == PlaybackState.STOPPED
+
+
+async def test_short_outage_keeps_playing(backend, monkeypatch):
+    backend._furthest_position_ms = 20_000
+    go_offline(backend)
+    await poll_offline(backend, monkeypatch, times=2, seconds_per_poll=STATE_POLL_INTERVAL_SECONDS)
+    backend.interrupted.assert_not_called()
+    assert backend._state == PlaybackState.PLAYING
+
+
+async def test_renderer_back_after_outage_does_not_end_the_track(backend, monkeypatch):
+    """Once given up on, the renderer's own stop of that URL is not a track end."""
+    backend._furthest_position_ms = 199_000
+    go_offline(backend)
+    backend._client.get_transport_info.side_effect = [None, None, None, "PLAYING", "STOPPED"]
+    await poll_offline(
+        backend, monkeypatch, times=5, seconds_per_poll=STATE_UNREADABLE_LIMIT_SECONDS / 2
+    )
+    backend.interrupted.assert_called_once_with(199_000)
+    backend.ended.assert_not_called()
+
+
+async def test_paused_renderer_that_stays_unreachable_reads_as_stopped(backend, monkeypatch):
+    backend._state = PlaybackState.PAUSED
+    go_offline(backend)
+    await poll_offline(
+        backend, monkeypatch, times=4, seconds_per_poll=STATE_UNREADABLE_LIMIT_SECONDS / 2
+    )
+    backend.interrupted.assert_not_called()
+    backend.ended.assert_not_called()
+    assert await backend.get_state() == PlaybackState.STOPPED
+
+
+async def test_undeliverable_track_is_skipped_while_state_is_unreadable(backend, monkeypatch):
+    """The #33 skip does not need the transport state, so a silent renderer gets it too."""
+    backend._client.get_transport_info.return_value = None
+    backend._on_delivery_failure("123", True)
+    await poll(backend, monkeypatch, times=3)
+    backend.ended.assert_called_once()
+    backend.interrupted.assert_not_called()
 
 
 async def test_stream_cut_short_by_the_proxy_still_advances(backend, monkeypatch):
