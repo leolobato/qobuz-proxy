@@ -41,6 +41,17 @@ _HANDOFF_POSITION_THRESHOLD_MS = 5000
 # prematurely stop a normal paused track or lose its resume position.
 _PAUSED_STOP_CONFIRMATIONS = 3
 
+# How often the monitor reads the renderer's volume while playing or paused, so
+# a change made outside the Qobuz app (the speaker's own app, Home Assistant)
+# reaches the app's slider.
+VOLUME_POLL_INTERVAL_SECONDS = 5.0
+# A volume read this soon after our own change can still return the old level
+# (a DLNA client may hold a change back for a moment), so it is skipped.
+VOLUME_SETTLE_SECONDS = 2.0
+# A volume read gives up after this long: a renderer that stopped answering
+# would otherwise hold it for the client's full retry budget (~34 s).
+VOLUME_READ_TIMEOUT_SECONDS = 3.0
+
 # After a WebSocket reconnect, the Qobuz server replays its last-known session
 # snapshot via SET_STATE — typically PAUSED at a position from before the drop.
 # If the renderer is actually still playing further along the same track, treat
@@ -121,6 +132,18 @@ class QobuzPlayer:
         self._volume: int = 50  # Cached volume level (0-100)
         self._fixed_volume: bool = False  # From config
         self._volume_report_callback: Optional[Callable[[int], asyncio.Future]] = None
+        # Volume changes go to the renderer one at a time and only the newest
+        # waiting level is sent: a slider drag sends a burst of levels, and a
+        # slow renderer (~200 ms per change on Sonos) would otherwise replay
+        # them all and echo each one back, pulling the app's slider backwards.
+        self._volume_lock = asyncio.Lock()
+        self._volume_request_seq = 0
+        self._volume_target: Optional[int] = None
+        self._last_volume_set_at = 0.0
+        self._next_volume_poll_at = 0.0
+        # The read runs beside the monitor loop so a slow renderer can't hold
+        # up position polling or gapless arming.
+        self._volume_sync_task: Optional[asyncio.Task] = None
 
         # File quality report callback - called when track starts playing
         self._file_quality_report_callback: Optional[Callable[[int], asyncio.Future]] = None
@@ -193,7 +216,11 @@ class QobuzPlayer:
         self._clear_skip_pending()
 
         # Cancel background tasks
-        for task in [self._playback_monitor_task, self._state_update_task]:
+        for task in [
+            self._playback_monitor_task,
+            self._state_update_task,
+            self._volume_sync_task,
+        ]:
             if task:
                 task.cancel()
                 try:
@@ -278,12 +305,32 @@ class QobuzPlayer:
             logger.debug(f"Fixed volume mode: ignoring set_volume({level})")
             return self._volume  # Return current (ignored)
 
-        # Apply to backend
-        await self.backend.set_volume(clamped)
-        self._volume = clamped
+        self._volume_request_seq += 1
+        seq = self._volume_request_seq
+        self._volume_target = clamped
+        try:
+            async with self._volume_lock:
+                if seq != self._volume_request_seq:
+                    logger.debug(f"Volume {clamped} superseded by a newer level")
+                    return clamped
+                try:
+                    await self.backend.set_volume(clamped)
+                    self._volume = clamped
+                finally:
+                    self._last_volume_set_at = time.monotonic()
+                if seq != self._volume_request_seq:
+                    # A newer level is waiting and will report itself; echoing
+                    # this one would move the app's slider back.
+                    logger.info(f"Volume set to {clamped}")
+                    return clamped
 
-        # Report change to app
-        await self._report_volume_change()
+                # Report change to app
+                await self._report_volume_change()
+        finally:
+            # The newest request is done (or failed or was cancelled): nothing
+            # is on its way to the renderer any more.
+            if seq == self._volume_request_seq:
+                self._volume_target = None
 
         logger.info(f"Volume set to {clamped}")
         return clamped
@@ -298,7 +345,13 @@ class QobuzPlayer:
         Returns:
             New volume level after adjustment
         """
-        current = await self.get_volume()
+        # Build on a level still on its way to the renderer, not the old one.
+        # Otherwise use the cached level (kept fresh by the volume read-back):
+        # reading the renderer here would let two quick steps both start from
+        # the same level and lose one.
+        current = self._volume_target
+        if current is None:
+            current = self._volume
         new_level = current + delta
         return await self.set_volume(new_level)
 
@@ -325,6 +378,38 @@ class QobuzPlayer:
             await self._volume_report_callback(self._volume)
         except Exception as e:
             logger.error(f"Failed to report volume change: {e}")
+
+    async def _sync_volume_from_backend(self) -> None:
+        """Report a renderer volume change made outside the Qobuz app."""
+        now = time.monotonic()
+        if now < self._next_volume_poll_at:
+            return
+        self._next_volume_poll_at = now + VOLUME_POLL_INTERVAL_SECONDS
+        if (
+            self._fixed_volume
+            or self._volume_lock.locked()
+            or self._volume_target is not None
+            or now - self._last_volume_set_at < VOLUME_SETTLE_SECONDS
+        ):
+            return
+        seq = self._volume_request_seq
+        try:
+            level = await asyncio.wait_for(
+                self.backend.get_volume(), timeout=VOLUME_READ_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            logger.debug("Volume read timed out")
+            return
+        except Exception as e:
+            logger.debug(f"Volume read failed: {e}")
+            return
+        if seq != self._volume_request_seq or self._volume_lock.locked():
+            return  # The app changed the volume during the read
+        if level == self._volume:
+            return
+        logger.info(f"Speaker volume changed outside the app: {self._volume}% -> {level}%")
+        self._volume = level
+        await self._report_volume_change()
 
     async def broadcast_current_volume(self) -> None:
         """Refresh volume from the backend and re-emit it to the controller.
@@ -1846,6 +1931,13 @@ class QobuzPlayer:
         while self._is_running:
             try:
                 await asyncio.sleep(0.5)
+
+                if (
+                    self._state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+                    and time.monotonic() >= self._next_volume_poll_at
+                    and (self._volume_sync_task is None or self._volume_sync_task.done())
+                ):
+                    self._volume_sync_task = asyncio.create_task(self._sync_volume_from_backend())
 
                 if self._state == PlaybackState.PLAYING:
                     self._paused_stop_polls = 0

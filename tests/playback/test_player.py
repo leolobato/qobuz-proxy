@@ -446,3 +446,191 @@ class TestFixedVolume:
         player.set_fixed_volume_mode(True)
         assert await player.set_volume(30) == 100
         backend.set_volume.assert_not_awaited()
+
+
+def _slow_volume_backend(backend):
+    """Make backend.set_volume block until released, recording each level."""
+    sent: list[int] = []
+    release = asyncio.Event()
+
+    async def set_volume(level):
+        sent.append(level)
+        await release.wait()
+
+    backend.set_volume = AsyncMock(side_effect=set_volume)
+    return sent, release
+
+
+class TestVolumeDrag:
+    async def test_drag_sends_and_reports_only_the_newest_level(self):
+        """A slider drag on a slow renderer replayed every level and echoed each back."""
+        player, backend = _make_player()
+        sent, release = _slow_volume_backend(backend)
+        report = AsyncMock()
+        player.set_volume_report_callback(report)
+
+        first = asyncio.create_task(player.set_volume(55))
+        await asyncio.sleep(0)
+        rest = [asyncio.create_task(player.set_volume(v)) for v in range(54, 34, -1)]
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, *rest)
+
+        assert sent == [55, 35]
+        report.assert_awaited_once_with(35)
+        assert player._volume == 35
+
+    async def test_single_change_is_reported(self):
+        player, backend = _make_player()
+        backend.set_volume = AsyncMock()
+        report = AsyncMock()
+        player.set_volume_report_callback(report)
+        assert await player.set_volume(40) == 40
+        backend.set_volume.assert_awaited_once_with(40)
+        report.assert_awaited_once_with(40)
+
+    async def test_delta_builds_on_a_level_still_being_sent(self):
+        player, backend = _make_player()
+        sent, release = _slow_volume_backend(backend)
+        backend.get_volume = AsyncMock(return_value=50)
+        first = asyncio.create_task(player.set_volume(30))
+        await asyncio.sleep(0)
+        delta = asyncio.create_task(player.set_volume_delta(5))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, delta)
+        assert sent == [30, 35]
+
+
+class TestVolumeReadBack:
+    def _player(self, renderer_level):
+        player, backend = _make_player()
+        backend.get_volume = AsyncMock(return_value=renderer_level)
+        report = AsyncMock()
+        player.set_volume_report_callback(report)
+        player._volume = 31
+        return player, backend, report
+
+    async def test_change_made_outside_the_app_is_reported(self):
+        """Home Assistant moved the speaker to 16; the app kept showing 31."""
+        player, backend, report = self._player(16)
+        await player._sync_volume_from_backend()
+        report.assert_awaited_once_with(16)
+        assert player._volume == 16
+
+    async def test_same_level_is_not_reported(self):
+        player, backend, report = self._player(31)
+        await player._sync_volume_from_backend()
+        report.assert_not_awaited()
+
+    async def test_reads_at_most_every_poll_interval(self):
+        player, backend, report = self._player(16)
+        await player._sync_volume_from_backend()
+        await player._sync_volume_from_backend()
+        backend.get_volume.assert_awaited_once()
+
+    async def test_skipped_right_after_our_own_change(self):
+        player, backend, report = self._player(16)
+        backend.set_volume = AsyncMock()
+        await player.set_volume(31)
+        report.reset_mock()
+        await player._sync_volume_from_backend()
+        backend.get_volume.assert_not_awaited()
+        report.assert_not_awaited()
+
+    async def test_app_change_during_the_read_wins(self):
+        player, backend, report = self._player(16)
+        backend.set_volume = AsyncMock()
+
+        async def read_while_app_changes():
+            player._volume_request_seq += 1  # an app change lands mid-read
+            return 16
+
+        backend.get_volume = AsyncMock(side_effect=read_while_app_changes)
+        await player._sync_volume_from_backend()
+        report.assert_not_awaited()
+        assert player._volume == 31
+
+    async def test_fixed_volume_is_not_read(self):
+        player, backend, report = self._player(16)
+        player.set_fixed_volume_mode(True)
+        await player._sync_volume_from_backend()
+        backend.get_volume.assert_not_awaited()
+
+    async def test_cancelled_change_does_not_block_read_back(self):
+        player, backend, report = self._player(16)
+        sent, release = _slow_volume_backend(backend)
+        first = asyncio.create_task(player.set_volume(40))
+        await asyncio.sleep(0)
+        waiting = asyncio.create_task(player.set_volume(45))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        release.set()
+        await asyncio.gather(first, waiting, return_exceptions=True)
+        assert player._volume_target is None
+        player._last_volume_set_at = 0.0
+        await player._sync_volume_from_backend()
+        report.assert_awaited_with(16)
+
+    async def test_unanswered_read_gives_up(self, monkeypatch):
+        """An unreachable renderer held the read for the client's full retry budget."""
+        import qobuz_proxy.playback.player as player_module
+
+        monkeypatch.setattr(player_module, "VOLUME_READ_TIMEOUT_SECONDS", 0.01)
+        player, backend, report = self._player(16)
+
+        async def never_answers():
+            await asyncio.sleep(60)
+
+        backend.get_volume = AsyncMock(side_effect=never_answers)
+        await asyncio.wait_for(player._sync_volume_from_backend(), timeout=1)
+        report.assert_not_awaited()
+        assert player._volume == 31
+
+    async def test_failed_read_is_ignored(self):
+        player, backend, report = self._player(16)
+        backend.get_volume = AsyncMock(side_effect=ValueError("bad CurrentVolume"))
+        await player._sync_volume_from_backend()
+        report.assert_not_awaited()
+
+    async def test_monitor_loop_is_not_held_by_a_slow_read(self):
+        player, backend, report = self._player(16)
+        read_started = asyncio.Event()
+
+        async def slow_read():
+            read_started.set()
+            await asyncio.sleep(60)
+
+        backend.get_volume = AsyncMock(side_effect=slow_read)
+        backend.get_state = AsyncMock(return_value=PlaybackState.PAUSED)
+        player._state = PlaybackState.PAUSED
+        player._is_running = True
+        loop = asyncio.create_task(player._playback_monitor_loop())
+        await asyncio.wait_for(read_started.wait(), timeout=2)
+        polls = backend.get_state.await_count
+        await asyncio.sleep(1.2)
+        assert backend.get_state.await_count > polls
+        player._is_running = False
+        loop.cancel()
+        player._volume_sync_task.cancel()
+        await asyncio.gather(loop, player._volume_sync_task, return_exceptions=True)
+
+
+class TestVolumeDelta:
+    async def test_quick_steps_from_idle_are_not_lost(self):
+        """Two quick +5 steps both read the renderer's old level and sent the same one."""
+        player, backend = _make_player()
+        sent, release = _slow_volume_backend(backend)
+
+        async def slow_read():
+            await asyncio.sleep(0.01)
+            return 50
+
+        backend.get_volume = AsyncMock(side_effect=slow_read)
+        player._volume = 50
+        first = asyncio.create_task(player.set_volume_delta(5))
+        second = asyncio.create_task(player.set_volume_delta(5))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second)
+        assert sent[-1] == 60
