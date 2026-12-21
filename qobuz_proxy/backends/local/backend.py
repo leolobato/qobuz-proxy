@@ -48,7 +48,9 @@ CACHE_MAX_TRACKS = 4
 # Streaming mode: a next track whose decoded size (float32 PCM) would exceed
 # this is not decoded while the current one has more than the lead time left,
 # so two long hi-res tracks are not held decoded side by side for a whole
-# track. Smaller tracks (any CD-quality track) start downloading when armed.
+# track. Decoded audio takes 1.5 MB/s at 24/192 and 0.35 MB/s at CD quality,
+# so this holds back tracks over about 2 min at 24/192, 4.5 min at 24/96 and
+# 10 min at CD quality. Shorter tracks start downloading when armed.
 NEXT_STREAM_EARLY_MAX_BYTES = 200 * 1024 * 1024
 NEXT_STREAM_LEAD_SECONDS = 60.0
 
