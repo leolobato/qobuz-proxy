@@ -27,7 +27,7 @@ import logging
 import shutil
 import struct
 import time
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import aiohttp
 import numpy as np
@@ -48,17 +48,23 @@ def ffmpeg_path() -> Optional[str]:
     return shutil.which("ffmpeg")
 
 
+def new_session() -> aiohttp.ClientSession:
+    """A keep-alive session with the stall timeout downloads rely on."""
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=None, connect=CONNECT_TIMEOUT, sock_read=STALL_TIMEOUT)
+    )
+
+
 def _get_session() -> aiohttp.ClientSession:
-    """One keep-alive session for every download (bound to the running loop)."""
+    """Module-wide fallback session, for streams created without one."""
     global _session
-    loop = asyncio.get_running_loop()
-    if _session is None or _session.closed or getattr(_session, "_loop", loop) is not loop:
-        _session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(
-                total=None, connect=CONNECT_TIMEOUT, sock_read=STALL_TIMEOUT
-            )
-        )
+    if _session is None or _session.closed:
+        _session = new_session()
     return _session
+
+
+class DecoderError(RuntimeError):
+    """ffmpeg failed or exited early. Not a network error, so never retried."""
 
 
 def parse_streaminfo(head: bytes) -> Optional[tuple[int, int, int]]:
@@ -84,9 +90,20 @@ def parse_streaminfo(head: bytes) -> Optional[tuple[int, int, int]]:
 class ProgressiveAudio:
     """A track being downloaded and decoded, readable while it grows."""
 
-    def __init__(self, url: str, label: str = "") -> None:
+    def __init__(
+        self,
+        url: str,
+        label: str = "",
+        session: Optional[Callable[[], aiohttp.ClientSession]] = None,
+        on_change: Optional[Callable[[], None]] = None,
+    ) -> None:
         self.url = url
         self.label = label or url[:40]
+        self._session_getter = session or _get_session
+        # Called when the memory held changes a lot (buffer allocated, stream
+        # finished), so the owner can re-check its cache budget.
+        self._on_change = on_change
+        self._reader_task: Optional[asyncio.Task[None]] = None
         self.sample_rate = 0
         self.channels = 2
         self._expected = 0  # total frames from STREAMINFO (0 = unknown)
@@ -101,6 +118,7 @@ class ProgressiveAudio:
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._started = time.monotonic()
         self.first_audio_s: Optional[float] = None
+        self._decode_failure: Optional[BaseException] = None
 
     # ------------------------------------------------------------------
     # Array-like view used by the feeding loop
@@ -123,10 +141,17 @@ class ProgressiveAudio:
         return self._decoded
 
     @property
-    def nbytes(self) -> int:
-        return int(self._data.nbytes)
+    def length_known(self) -> bool:
+        """Whether len() is the track's real length (STREAMINFO or download done)."""
+        return self.done or self._expected > 0
 
-    def __getitem__(self, key):  # type: ignore[no-untyped-def]
+    @property
+    def nbytes(self) -> int:
+        # A trimmed array is a view: the full allocation stays alive
+        base = self._data.base
+        return int(base.nbytes if isinstance(base, np.ndarray) else self._data.nbytes)
+
+    def __getitem__(self, key: slice) -> "np.ndarray[Any, np.dtype[np.float32]]":
         if isinstance(key, slice):
             start, stop, step = key.indices(self._decoded)
             return self._data[start:stop:step]
@@ -208,7 +233,16 @@ class ProgressiveAudio:
         except Exception as e:  # noqa: BLE001
             self.error = e
             logger.warning(f"Streaming download failed ({self.label}): {e}")
+            # The download side gave up: stop the decoder, which would
+            # otherwise wait for input forever, and let the reader finish.
+            self._kill()
+            if self._proc is not None:
+                await self._proc.wait()
+            if self._reader_task is not None:
+                await asyncio.gather(self._reader_task, return_exceptions=True)
         finally:
+            if self._reader_task is not None and not self._reader_task.done():
+                self._reader_task.cancel()
             self.done = True
             if self._decoded and self._decoded < len(self._data):
                 self._data = self._data[: self._decoded]
@@ -220,17 +254,24 @@ class ProgressiveAudio:
                     f"{self.bytes_downloaded / 1e6:.1f} MB in {elapsed:.1f} s, "
                     f"{self._decoded} frames"
                 )
+            self._changed()
+
+    def _changed(self) -> None:
+        if self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"Stream change callback failed: {e}")
 
     async def _download_and_decode(self) -> None:
         head = b""
-        reader_task: Optional[asyncio.Task[None]] = None
         retries = 0
         while True:
-            headers = {}
+            headers: dict[str, str] = {}
             if self.bytes_downloaded:
                 headers["Range"] = f"bytes={self.bytes_downloaded}-"
             try:
-                session = _get_session()
+                session = self._session_getter()
                 async with session.get(self.url, headers=headers) as resp:
                     if self.bytes_downloaded and resp.status != 206:
                         raise RuntimeError(f"resume refused (HTTP {resp.status})")
@@ -246,11 +287,9 @@ class ProgressiveAudio:
                                 raise RuntimeError("not a FLAC stream")
                             self._configure(*info)
                             await self._spawn_decoder()
-                            reader_task = asyncio.create_task(self._read_pcm())
+                            self._reader_task = asyncio.create_task(self._read_pcm())
                             chunk, head = head, b""
-                        assert self._proc is not None and self._proc.stdin is not None
-                        self._proc.stdin.write(chunk)
-                        await self._proc.stdin.drain()
+                        await self._feed_decoder(chunk)
                 break  # body complete
             except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as e:
                 retries += 1
@@ -266,11 +305,31 @@ class ProgressiveAudio:
             raise RuntimeError("empty stream")
         assert self._proc.stdin is not None
         self._proc.stdin.close()
-        if reader_task is not None:
-            await reader_task
+        if self._reader_task is not None:
+            await self._reader_task
         rc = await self._proc.wait()
-        if rc != 0 and self._decoded == 0:
-            raise RuntimeError(f"ffmpeg exited with {rc}")
+        if self._decode_failure is not None:
+            raise DecoderError(f"decoding failed: {self._decode_failure}")
+        if rc != 0:
+            # Frames already decoded still play, but the stream is marked
+            # failed so a later play of this track downloads it again.
+            raise DecoderError(f"ffmpeg exited with {rc}")
+
+    async def _feed_decoder(self, chunk: bytes) -> None:
+        """Write downloaded bytes to ffmpeg.
+
+        A dead decoder (crashed, or killed after a PCM read error) closes the
+        pipe: that must fail the stream, not look like a network error and
+        trigger HTTP resumes into a process that is gone.
+        """
+        assert self._proc is not None and self._proc.stdin is not None
+        if self._decode_failure is not None:
+            raise DecoderError(f"decoding failed: {self._decode_failure}")
+        try:
+            self._proc.stdin.write(chunk)
+            await self._proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError) as e:
+            raise DecoderError(f"decoder exited early: {e}") from e
 
     def _configure(self, sample_rate: int, channels: int, total: int) -> None:
         self.sample_rate = sample_rate
@@ -280,15 +339,27 @@ class ProgressiveAudio:
         self._data = np.zeros((size, channels), dtype=np.float32)
         self._header.set()
         self._signal()
+        self._changed()
 
     async def _spawn_decoder(self) -> None:
         exe = ffmpeg_path()
         if exe is None:
             raise RuntimeError("ffmpeg not found")
         self._proc = await asyncio.create_subprocess_exec(
-            exe, "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-f", "flac", "-i", "pipe:0",
-            "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1",
+            exe,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "flac",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "pipe:1",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -298,19 +369,25 @@ class ProgressiveAudio:
         assert self._proc is not None and self._proc.stdout is not None
         frame_bytes = 4 * self.channels
         pending = b""
-        while True:
-            block = await self._proc.stdout.read(256 * 1024)
-            if not block:
-                break
-            pending += block
-            usable = len(pending) - len(pending) % frame_bytes
-            if usable == 0:
-                continue
-            frames = np.frombuffer(pending[:usable], dtype=np.float32).reshape(
-                -1, self.channels
-            )
-            pending = pending[usable:]
-            self._append(frames)
+        try:
+            while True:
+                block = await self._proc.stdout.read(256 * 1024)
+                if not block:
+                    break
+                pending += block
+                usable = len(pending) - len(pending) % frame_bytes
+                if usable == 0:
+                    continue
+                frames = np.frombuffer(pending[:usable], dtype=np.float32).reshape(
+                    -1, self.channels
+                )
+                pending = pending[usable:]
+                self._append(frames)
+        except Exception as e:  # noqa: BLE001
+            # Stop the decoder so the download side sees a closed pipe
+            # instead of blocking forever on a full one.
+            self._decode_failure = e
+            self._kill()
 
     def _append(self, frames: np.ndarray) -> None:
         end = self._decoded + len(frames)

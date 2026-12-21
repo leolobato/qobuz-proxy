@@ -29,7 +29,7 @@ from qobuz_proxy.backends.types import (
     PlaybackState,
 )
 from .device import AudioDeviceInfo, resolve_device
-from .progressive import ProgressiveAudio, ffmpeg_path
+from .progressive import ProgressiveAudio, ffmpeg_path, new_session
 from .ring_buffer import RingBuffer
 from .stream import AudioOutputStream
 
@@ -45,8 +45,15 @@ NEXT_TRACK_GRACE_SECONDS = 10.0
 # forth, re-armed next track). Bounded by memory, not by count.
 CACHE_MAX_BYTES = 400 * 1024 * 1024
 CACHE_MAX_TRACKS = 4
+# Streaming mode: a next track whose decoded size (float32 PCM) would exceed
+# this is not decoded while the current one has more than the lead time left,
+# so two long hi-res tracks are not held decoded side by side for a whole
+# track. Smaller tracks (any CD-quality track) start downloading when armed.
+NEXT_STREAM_EARLY_MAX_BYTES = 200 * 1024 * 1024
+NEXT_STREAM_LEAD_SECONDS = 60.0
 
 AudioData = Union[np.ndarray, ProgressiveAudio]
+CacheKey = tuple[str, int, int]
 
 
 def _streaming_default() -> bool:
@@ -71,7 +78,11 @@ class LocalAudioBackend(AudioBackend):
         self._buffer_size = buffer_size
         self._streaming = _streaming_default() if streaming is None else streaming
         # Streaming mode: track cache, key (track_id, sample_rate, bit_depth)
-        self._cache: "OrderedDict[tuple, ProgressiveAudio]" = OrderedDict()
+        self._cache: "OrderedDict[CacheKey, ProgressiveAudio]" = OrderedDict()
+        self._http: Optional[aiohttp.ClientSession] = None
+        self._closing: set["asyncio.Task[None]"] = set()
+        # Stream play() is waiting on (not yet _audio_data): never evicted
+        self._opening: Optional[ProgressiveAudio] = None
 
         # Device and audio components (initialized in connect())
         self._device_info: Optional[AudioDeviceInfo] = None
@@ -93,8 +104,8 @@ class LocalAudioBackend(AudioBackend):
 
         # Gapless: prefetched next track (compressed bytes; decoded at transition)
         self._next_track_meta: Optional[BackendTrackMetadata] = None
-        self._next_prefetch_task: Optional["asyncio.Task[bytes]"] = None
-        self._next_decode_task: Optional["asyncio.Task[tuple[np.ndarray, int]]"] = None
+        self._next_prefetch_task: Optional["asyncio.Task[Union[bytes, ProgressiveAudio]]"] = None
+        self._next_decode_task: Optional["asyncio.Task[tuple[AudioData, int]]"] = None
 
         # Gapless: audio data has been swapped to the next track but the old
         # track's tail is still draining from the ring buffer
@@ -133,6 +144,7 @@ class LocalAudioBackend(AudioBackend):
         try:
             next_audio = await self._take_next_track_audio() if reuse_next else None
             await self.clear_next_track()
+            audio_data: AudioData
             if next_audio is not None:
                 audio_data, sample_rate = next_audio
                 logger.info(f"Reusing prefetched audio for track {metadata.track_id}")
@@ -178,37 +190,51 @@ class LocalAudioBackend(AudioBackend):
     # Streaming mode helpers
     # ------------------------------------------------------------------
     @staticmethod
-    def _cache_key(metadata: BackendTrackMetadata) -> tuple:
+    def _cache_key(metadata: BackendTrackMetadata) -> CacheKey:
         return (metadata.track_id, metadata.sample_rate, metadata.bit_depth)
+
+    def _session(self) -> aiohttp.ClientSession:
+        """This backend's keep-alive session for streaming downloads."""
+        if self._http is None or self._http.closed:
+            self._http = new_session()
+        return self._http
+
+    def _close_later(self, pa: ProgressiveAudio) -> None:
+        """Stop a dropped stream in the background, keeping a task reference."""
+        task = asyncio.create_task(pa.close())
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
 
     def _cache_get_or_start(self, url: str, metadata: BackendTrackMetadata) -> ProgressiveAudio:
         """Return the cached stream for this track, or start downloading it.
 
-        A stream that failed before decoding anything is restarted (the URL
-        may have expired); a stream that is complete or still running is
-        reused as is, so re-arming the same next track never restarts it.
+        A stream that is complete or still running is reused as is, so
+        re-arming the same next track never restarts it. A stream that failed
+        (expired URL, refused resume, decoder error) is started again with the
+        fresh URL: reusing it would replay the track cut short.
         """
         key = self._cache_key(metadata)
         pa = self._cache.get(key)
-        if pa is not None and pa.error is not None and pa.frames_available == 0:
+        if pa is not None and pa.error is not None:
             self._cache.pop(key, None)
-            pa = None
-        if pa is not None and pa.error is not None and not pa.done:
+            self._close_later(pa)
             pa = None
         if pa is None:
             label = f"{metadata.artist} - {metadata.title}".strip(" -") or str(metadata.track_id)
-            pa = ProgressiveAudio(url, label).start()
+            pa = ProgressiveAudio(
+                url, label, session=self._session, on_change=self._evict_cache
+            ).start()
             self._cache[key] = pa
         self._cache.move_to_end(key)
         self._evict_cache(keep=key)
         return pa
 
-    def _evict_cache(self, keep: Optional[tuple] = None) -> None:
+    def _evict_cache(self, keep: Optional[CacheKey] = None) -> None:
         """Drop the oldest cached tracks beyond the memory / count limits.
 
         The playing track and the armed next track are never evicted.
         """
-        protected = {id(self._audio_data), id(self._next_stream)}
+        protected = {id(self._audio_data), id(self._next_stream), id(self._opening)}
         while True:
             total = sum(pa.nbytes for pa in self._cache.values())
             if total <= CACHE_MAX_BYTES and len(self._cache) <= CACHE_MAX_TRACKS:
@@ -220,15 +246,14 @@ class LocalAudioBackend(AudioBackend):
             if victim is None:
                 return
             pa = self._cache.pop(victim)
-            asyncio.create_task(pa.close())
+            self._close_later(pa)
             logger.debug(f"Cache: dropped track {victim[0]}")
 
-    async def _open_audio(
-        self, url: str, metadata: BackendTrackMetadata
-    ) -> tuple[AudioData, int]:
+    async def _open_audio(self, url: str, metadata: BackendTrackMetadata) -> tuple[AudioData, int]:
         """Start a track: streaming when available, whole-file otherwise."""
         if self._streaming:
             pa = self._cache_get_or_start(url, metadata)
+            self._opening = pa
             try:
                 await pa.wait_prebuffer()
                 return pa, pa.sample_rate
@@ -236,6 +261,8 @@ class LocalAudioBackend(AudioBackend):
                 logger.warning(f"Streaming start failed, downloading whole file: {e}")
                 self._cache.pop(self._cache_key(metadata), None)
                 await pa.close()
+            finally:
+                self._opening = None
         return await self._download_and_decode(url)
 
     async def _prefetch_stream(self, url: str, metadata: BackendTrackMetadata) -> ProgressiveAudio:
@@ -243,6 +270,12 @@ class LocalAudioBackend(AudioBackend):
 
         Cancelling this wrapper leaves the stream itself running in the cache.
         """
+        key = self._cache_key(metadata)
+        cached = self._cache.get(key)
+        if (cached is None or cached.error is not None) and (
+            self._estimated_decoded_bytes(metadata) > NEXT_STREAM_EARLY_MAX_BYTES
+        ):
+            await self._wait_for_next_stream_lead(metadata)
         pa = self._cache_get_or_start(url, metadata)
         self._next_stream = pa
         try:
@@ -257,6 +290,42 @@ class LocalAudioBackend(AudioBackend):
             await pa.close()
             return await self._download(url)  # type: ignore[return-value]
         return pa
+
+    @staticmethod
+    def _estimated_decoded_bytes(metadata: BackendTrackMetadata) -> int:
+        """Decoded float32 stereo size of a track, 0 when the format is unknown."""
+        return int(metadata.duration_ms / 1000 * metadata.sample_rate * 2 * 4)
+
+    def _remaining_play_seconds(self) -> Optional[float]:
+        """Audio left in the current track, None when nothing is feeding."""
+        if (
+            self._feeding_task is None
+            or self._feeding_task.done()
+            or self._audio_data is None
+            or self._sample_rate == 0
+        ):
+            return None
+        buffered = self._ring_buffer.available() if self._ring_buffer else 0
+        return (self._total_frames - self._frames_fed + buffered) / self._sample_rate
+
+    async def _wait_for_next_stream_lead(self, metadata: BackendTrackMetadata) -> None:
+        """Hold back a large next track until the current one nears its end.
+
+        Returns at once when nothing is playing, e.g. on a manual skip to the
+        armed track (play() cancels the feeder before taking the prefetch).
+        """
+        logged = False
+        while True:
+            remaining = self._remaining_play_seconds()
+            if remaining is None or remaining <= NEXT_STREAM_LEAD_SECONDS:
+                return
+            if not logged:
+                logger.info(
+                    f"Gapless: next track {metadata.track_id} is large; streaming it "
+                    f"{NEXT_STREAM_LEAD_SECONDS:.0f} s before the current track ends"
+                )
+                logged = True
+            await asyncio.sleep(0.5)
 
     async def _download(self, url: str) -> bytes:
         """Download the audio file bytes."""
@@ -277,6 +346,11 @@ class LocalAudioBackend(AudioBackend):
         prefetch is already decoding: it is returned as is.
         """
         if isinstance(data, ProgressiveAudio):
+            if data.error is not None:
+                # The prefetch failed after its header arrived. Refuse it, so
+                # the caller downloads the track again with a fresh URL
+                # instead of playing the part that arrived.
+                raise RuntimeError(f"prefetched stream failed: {data.error}")
             return data, data.sample_rate
         import soundfile as sf
 
@@ -291,7 +365,7 @@ class LocalAudioBackend(AudioBackend):
         logger.debug(f"Decoded: {len(audio_data)} frames, {audio_data.shape[1]}ch, {sample_rate}Hz")
         return audio_data, sample_rate
 
-    async def _download_and_decode(self, url: str) -> tuple[np.ndarray, int]:
+    async def _download_and_decode(self, url: str) -> tuple[AudioData, int]:
         """Download audio file and decode to float32 numpy array."""
         return await self._decode(await self._download(url))
 
@@ -336,21 +410,30 @@ class LocalAudioBackend(AudioBackend):
 
     async def _feed_current_track(self) -> None:
         """Feed the current track's remaining frames into the ring buffer."""
+        assert self._ring_buffer is not None and self._audio_data is not None
         while True:
-            streaming = isinstance(self._audio_data, ProgressiveAudio)
-            if streaming:
+            source = self._audio_data if isinstance(self._audio_data, ProgressiveAudio) else None
+            if source is not None:
                 # The length is final once the download is complete
-                self._total_frames = len(self._audio_data)
-            if self._frames_fed >= self._total_frames:
+                self._total_frames = len(source)
+            # A stream still decoding may be longer than it looks when its
+            # header gave no length: only a finished one is over.
+            still_growing = source is not None and not source.done
+            if self._frames_fed >= self._total_frames and not still_growing:
                 break
             # Handle seek
             if self._seek_target is not None:
                 target = self._seek_target
                 self._seek_target = None
                 self._ring_buffer.clear()
-                self._frames_fed = min(target, self._total_frames)
+                # Without a known length the target may not be decoded yet:
+                # keep it, and the wait below holds until it arrives
+                if source is not None and not source.length_known:
+                    self._frames_fed = target
+                else:
+                    self._frames_fed = min(target, self._total_frames)
                 logger.debug(f"Seek applied: jumping to frame {self._frames_fed}")
-                if self._frames_fed >= self._total_frames:
+                if self._frames_fed >= self._total_frames and not still_growing:
                     break
                 # Notify position immediately after seek
                 position_ms = int(self._frames_fed / self._sample_rate * 1000)
@@ -367,9 +450,8 @@ class LocalAudioBackend(AudioBackend):
             # Feed next chunk
             end = min(self._frames_fed + CHUNK_SIZE, self._total_frames)
             chunk = self._audio_data[self._frames_fed : end]
-            if streaming and len(chunk) == 0:
+            if source is not None and len(chunk) == 0:
                 # Decoding is behind playback: wait for more frames
-                source = self._audio_data
                 if source.done:
                     if source.error is not None:
                         logger.warning(
@@ -424,9 +506,8 @@ class LocalAudioBackend(AudioBackend):
         self._next_track_meta = metadata
         if self._streaming:
             cached = self._cache.get(self._cache_key(metadata))
-            reuse = cached is not None and (cached.error is None or cached.frames_available > 0)
             self._next_prefetch_task = asyncio.create_task(self._prefetch_stream(url, metadata))
-            if reuse:
+            if cached is not None and cached.error is None:
                 state = "complete" if cached.done else "in progress"
                 logger.debug(f"Gapless: next track {metadata.track_id} already cached ({state})")
             else:
@@ -442,8 +523,10 @@ class LocalAudioBackend(AudioBackend):
         self._next_prefetch_task = None
         self._next_decode_task = None
         self._next_track_meta = None
-        # Streaming: the stream itself stays in the cache for a later re-arm
+        # Streaming: the stream itself stays in the cache for a later re-arm,
+        # unless that puts the cache over budget
         self._next_stream = None
+        self._evict_cache()
         for task in tasks:
             if task is None:
                 continue
@@ -460,7 +543,7 @@ class LocalAudioBackend(AudioBackend):
         """Whether a next track is currently prefetching or prefetched."""
         return self._next_prefetch_task is not None
 
-    async def _take_next_track_audio(self) -> Optional[tuple[np.ndarray, int]]:
+    async def _take_next_track_audio(self) -> Optional[tuple[AudioData, int]]:
         """Wait for the armed next track's download, then decode it.
 
         Returns None when no next track is armed, the prefetch was cancelled,
@@ -587,6 +670,8 @@ class LocalAudioBackend(AudioBackend):
         self._total_frames = len(audio_data)
         self._frames_fed = 0
         self._seek_target = None
+        # The finished track is no longer protected: drop it if over budget
+        self._evict_cache()
         return True
 
     def _maybe_complete_transition(self) -> None:
@@ -650,6 +735,8 @@ class LocalAudioBackend(AudioBackend):
             self._stream.stop()
         self._frames_fed = 0
         self._audio_data = None
+        # A stopped track is no longer protected: release it if over budget
+        self._evict_cache()
         self._notify_state_change(PlaybackState.STOPPED)
 
     async def seek(self, position_ms: int) -> None:
@@ -659,8 +746,12 @@ class LocalAudioBackend(AudioBackend):
 
         target_frame = int(position_ms / 1000 * self._sample_rate)
 
-        # Edge case: seek beyond duration → trigger track end
-        if target_frame >= self._total_frames:
+        # Edge case: seek beyond duration → trigger track end. A stream whose
+        # header gave no length is only known to end once it is downloaded.
+        length_known = (
+            not isinstance(self._audio_data, ProgressiveAudio) or self._audio_data.length_known
+        )
+        if length_known and target_frame >= self._total_frames:
             logger.debug(f"Seek beyond duration ({position_ms}ms), ending track")
             await self._cancel_feeding()
             if self._ring_buffer:
@@ -766,6 +857,11 @@ class LocalAudioBackend(AudioBackend):
         cached, self._cache = list(self._cache.values()), OrderedDict()
         for pa in cached:
             await pa.close()
+        if self._closing:
+            await asyncio.gather(*self._closing, return_exceptions=True)
+        if self._http is not None:
+            await self._http.close()
+            self._http = None
         if self._stream:
             self._stream.close()
             self._stream = None
